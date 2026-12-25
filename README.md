@@ -13,9 +13,60 @@
    
 ![image](https://github.com/Devil4ngle/SquadMortarOverlay/assets/101042789/2debdd3f-e5a2-4f13-9a59-fb48c6bd3b72)
 
-## Unsupported Screen Size
-If your screen size is not supported, please join Discord so I will add it: 
-[Squadmortar Overlay Discord](https://discord.gg/Qc5y4satdz).
+## Connect SquadCalc
+The connector is off by default, so you need to turn it on once in your browser:
+1. Open [SquadCalc](https://squadcalc.app/) and go to **Settings > Mortars**.
+2. Under **Other**, tick **Squad Mortar Overlay connector**.
+3. Click **Allow** when the browser asks to access other apps and services on this device. **It won't connect without this.** Older versions ask to connect to devices on your local network instead.
+
+![Tick the connector in Settings > Mortars, then click Allow](docs/squadcalc-connector.png)
+
+With `squadMortarOverlay.exe` running, the label next to the setting changes from "Connecting..." to "Connected".
+
+Clicked Block by mistake? Click the icon to the left of the address bar, allow the permission again and reload the page.
+
+## Set the minimap region
+Do this once, and again if you change your resolution:
+1. Open the CapsLock map in Squad.
+2. In the app, click the button next to **Minimap region** and switch back to Squad. You have 3 seconds.
+3. Drag a box over the whole map area and press **Enter** (**Escape** cancels).
+
+This works with any screen size.
+
+## How to use it
+1. Pick the same map in SquadCalc as in your game.
+2. Open the CapsLock map in Squad and press the hotkey (`!` by default).
+3. You hear a shutter sound and see a yellow camera icon. A few seconds later your in-game map, with all its markers, is on SquadCalc.
+4. Place your mortar and targets in SquadCalc. The elevation and bearing of each target show up on top of Squad, for example `1076 | 262.1°`.
+
+The first screenshot on each map takes a little longer.
+
+## Settings
+![The app window](docs/app.png)
+
+| Setting | What it does |
+| --- | --- |
+| **Show overlay** | Shows or hides the elevation and bearing on top of Squad. It stays hidden while there are no targets. |
+| **High quality** | Sharper map on SquadCalc, but each screenshot takes longer. |
+| **Text size** | Size of the overlay text. |
+| **Overlay position** | Where the overlay text is on your screen, in pixels from the left and from the top. |
+| **Screenshot hotkey** | The key that takes the screenshot. One key only, for example `F8`. Combinations like `ctrl+m` don't work. |
+| **Minimap region** | The part of your screen that is captured. |
+| **Check for updates** | Tells you if there is a newer version. |
+
+Settings are saved in the `config` folder, in the folder you start the app from.
+
+## Something doesn't work?
+| Problem | Fix |
+| --- | --- |
+| SquadCalc stays on "Connecting..." | Check that the app is running and that you clicked **Allow** in the browser. Brave is not supported. |
+| "Could not match it to the SquadCalc map" | Check that SquadCalc is on the same map as your game, the CapsLock map is open and the minimap region is right. Try zooming in or out a bit. |
+| "Set the minimap region first" | See [Set the minimap region](#set-the-minimap-region). |
+| Error sound after the hotkey | The screenshot failed. The reason is shown in the app window, and SquadCalc keeps showing the previous screenshot. |
+| "Already running" | The app is already open. Only one can run at a time. |
+| The HD button on SquadCalc is disabled | HD maps don't work together with the overlay. |
+
+Still stuck? Ask on the [Squadmortar Overlay Discord](https://discord.gg/Qc5y4satdz).
 
 ## Will this program get you banned?
 No, this program won't get you banned. Here's why it's completely safe:

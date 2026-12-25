@@ -2,31 +2,9 @@ import cv2
 import numpy as np
 import pyautogui
 
-# Overlay quality presets. "speed" reproduces the original fast pipeline;
-# "quality" renders at full resolution with better matching/encoding (slower).
-QUALITY_PRESETS = {
-    "speed": {
-        "base_scale": 0.8,                  # output canvas scale (vs. source map)
-        "sift_scale": 0.5,                  # matching scale (vs. base)
-        "flann_trees": 1,
-        "flann_checks": 10,
-        "ratio": 0.7,                       # Lowe ratio test
-        "jpeg_quality": 95,
-        "downscale_interp": cv2.INTER_LINEAR,
-        "warp_interp": cv2.INTER_LINEAR,
-    },
-    "quality": {
-        "base_scale": 1.0,                  # full-resolution output
-        "sift_scale": 0.7,                  # more features -> better alignment
-        "flann_trees": 5,
-        "flann_checks": 50,
-        "ratio": 0.72,
-        "jpeg_quality": 98,
-        "downscale_interp": cv2.INTER_AREA,
-        "warp_interp": cv2.INTER_CUBIC,
-    },
-}
-
+MAP_SEARCH_SIZES = (2048, 4096)  # map size in px used for matching: the fast one first, then the thorough one
+MIN_MATCHES = 10                 # fewer agreeing points than this is not a reliable match
+SIFT_OFFSET = 0.25               # OpenCV reports SIFT points 0.25px too far right/down
 
 class ImageCache:
     def __init__(self):
@@ -52,73 +30,144 @@ def _get_full_minimap(image_data, map_name):
     cached = image_cache.get_image(key)
     if cached is not None:
         return cached
+    image_cache.memory_cache.clear()  # only keep the current map, each one takes over 100 MB
     decoded = cv2.imdecode(np.frombuffer(image_data, np.uint8), cv2.IMREAD_COLOR)
     image_cache.store_image(key, decoded)
     return decoded
 
 
-def _get_scaled(image, scale, cache_key, interp):
-    cached = image_cache.get_image(cache_key)
-    if cached is not None:
-        return cached
-    resized = image if scale == 1.0 else cv2.resize(
-        image, None, fx=scale, fy=scale, interpolation=interp)
-    image_cache.store_image(cache_key, resized)
-    return resized
+def _get_map_features(full, map_name, search_size):
+    """SIFT points and search index of the map. Slow, so done once per map"""
+    key = f"{map_name}_features_{search_size}"
+    cached = image_cache.get_image(key)
+    if cached is None:
+        scale = min(1.0, search_size / max(full.shape[:2]))
+        small = cv2.resize(cv2.cvtColor(full, cv2.COLOR_BGR2GRAY), None, fx=scale, fy=scale,
+                           interpolation=cv2.INTER_AREA)
+        keypoints, descriptors = cv2.SIFT_create().detectAndCompute(small, None)
+        index = cv2.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=48))
+        index.add([descriptors])
+        index.train()
+        cached = (_points(keypoints) / scale, index)
+        image_cache.store_image(key, cached)
+    return cached
+
+
+def _points(keypoints):
+    """Keypoint positions measured from the image edge instead of the first pixel center"""
+    return np.float64([k.pt for k in keypoints]) + 0.5 - SIFT_OFFSET
+
+
+def locate(screenshot, full, map_name):
+    """Finds the screenshot on the map: map position = screenshot position * scale + offset.
+
+    The in-game map is never rotated or tilted, so only zoom and position are solved for.
+    """
+    for search_size in MAP_SEARCH_SIZES:
+        try:
+            return _locate(screenshot, full, map_name, search_size)
+        except ValueError:
+            pass
+    raise ValueError("No match")
+
+
+def _locate(screenshot, full, map_name, search_size):
+    map_points, index = _get_map_features(full, map_name, search_size)
+    keypoints, descriptors = cv2.SIFT_create().detectAndCompute(
+        cv2.cvtColor(screenshot, cv2.COLOR_BGR2GRAY), None)
+    pairs = index.knnMatch(descriptors, k=2) if len(keypoints) >= MIN_MATCHES else []
+    good = [m for m, n in pairs if m.distance < 0.75 * n.distance]
+    if len(good) < MIN_MATCHES:
+        raise ValueError("No match")
+
+    src = _points(keypoints)[[m.queryIdx for m in good]]
+    dst = map_points[[m.trainIdx for m in good]]
+    matrix, inliers = cv2.estimateAffinePartial2D(
+        src, dst, method=cv2.RANSAC, ransacReprojThreshold=4, maxIters=5000, confidence=0.999)
+    if matrix is None or inliers.sum() < MIN_MATCHES:
+        raise ValueError("No match")
+    # A rotated or absurdly zoomed result is a false match
+    if matrix[0, 0] < 0.05 or abs(matrix[1, 0]) > 0.02 * matrix[0, 0]:
+        raise ValueError("No match")
+
+    src, dst = src[inliers.ravel() > 0], dst[inliers.ravel() > 0]
+    src_mean, dst_mean = src.mean(axis=0), dst.mean(axis=0)
+    scale = ((src - src_mean) * (dst - dst_mean)).sum() / ((src - src_mean) ** 2).sum()
+    return scale, dst_mean - scale * src_mean
+
+
+def _place(image, scale, offset, size, interpolation):
+    """Draws image on an empty canvas, scaled and moved with sub-pixel precision"""
+    shift = scale * 0.5 - 0.5
+    matrix = np.float64([[scale, 0, offset[0] + shift], [0, scale, offset[1] + shift]])
+    return cv2.warpAffine(image, matrix, size, flags=interpolation, borderMode=cv2.BORDER_REPLICATE)
+
+
+def _map_detail(screenshot, full, scale, offset):
+    """Zoomed out, the screenshot is blurrier than the map. Returns the fine detail it is missing,
+    and how much of it to add: 0 on icons and lines, which are not part of the map."""
+    h, w = screenshot.shape[:2]
+    # The map as blurry as the screenshot; what the blur removed is the missing detail
+    soft = cv2.GaussianBlur(full, (0, 0), scale * 0.45)
+    shift = scale * 0.5 - 0.5
+    matrix = np.float64([[scale, 0, offset[0] + shift], [0, scale, offset[1] + shift]])
+    same_area = cv2.warpAffine(soft, matrix, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+
+    # The game shows the map in slightly different colors: fit those, ignoring icons and lines
+    x, y = (cv2.cvtColor(i, cv2.COLOR_BGR2GRAY).astype(np.float32) for i in (same_area, screenshot))
+    use = np.ones((h, w), bool)
+    for _ in range(3):
+        gain, bias = np.polyfit(x[use][::7], y[use][::7], 1)
+        difference = np.abs(x * gain + bias - y)
+        use = difference < max(2 * np.median(difference), 4)
+
+    limit = max(3 * np.median(difference), 16)
+    amount = cv2.erode(np.clip(2 - difference / limit, 0, 1), np.ones((3, 3), np.uint8))
+    return (full.astype(np.float32) - soft) * float(np.clip(gain, 0, 1.5)), amount
 
 
 def overlay_images(image_data, zoomed_in_image, map_name, mode="speed"):
-    preset = QUALITY_PRESETS.get(mode, QUALITY_PRESETS["speed"])
-    base_scale = preset["base_scale"]
-    sift_scale = preset["sift_scale"]
-    interp = preset["downscale_interp"]
-
     full = _get_full_minimap(image_data, map_name)
-    base = _get_scaled(full, base_scale, f"{map_name}_base_{mode}", interp)
-    base_small = _get_scaled(base, sift_scale, f"{map_name}_sift_{mode}", interp)
+    scale, offset = locate(zoomed_in_image, full, map_name)
+    high_quality = mode == "quality"
 
-    result_minimap = base.copy()
+    # High quality enlarges the map (up to 2x) so a zoomed-in screenshot keeps all its pixels
+    canvas_scale = min(max(1 / scale, 1.0), 2.0) if high_quality else 0.8
+    size = tuple(round(side * canvas_scale) for side in full.shape[1::-1])
+    interpolation = cv2.INTER_CUBIC if high_quality else cv2.INTER_LINEAR
+    canvas = full.copy() if canvas_scale == 1 else cv2.resize(full, size, interpolation=interpolation)
 
-    sift = cv2.SIFT_create()
-    kp1_small, des1_small = sift.detectAndCompute(base_small, None)
-    kp2, des2 = sift.detectAndCompute(zoomed_in_image, None)
+    # Only touch the part of the canvas that the screenshot covers
+    height, width = zoomed_in_image.shape[:2]
+    left, top = np.maximum(np.ceil(offset * canvas_scale), 0).astype(int)
+    right, bottom = np.minimum(
+        np.floor((offset + scale * np.array([width, height])) * canvas_scale), size).astype(int)
+    if right <= left or bottom <= top:
+        raise ValueError("No match")
+    area = (int(right - left), int(bottom - top))
+    draw_scale, draw_offset = scale * canvas_scale, offset * canvas_scale - (left, top)
 
-    if (des1_small is not None and des2 is not None
-            and len(kp1_small) >= 2 and len(kp2) >= 2):
-        flann = cv2.FlannBasedMatcher(
-            dict(algorithm=1, trees=preset["flann_trees"]),
-            dict(checks=preset["flann_checks"]),
-        )
-        matches = flann.knnMatch(des1_small, des2, k=2)
+    source = zoomed_in_image
+    if draw_scale < 1:  # shrink properly first, warping alone would skip pixels
+        source = cv2.resize(source, (round(width * draw_scale), round(height * draw_scale)),
+                            interpolation=cv2.INTER_AREA)
+        draw_scale = draw_scale * width / source.shape[1]
+    patch = _place(source, draw_scale, draw_offset, area, interpolation)
 
-        good_matches = []
-        for pair in matches:
-            if len(pair) < 2:
-                continue
-            m, n = pair
-            if m.distance < preset["ratio"] * n.distance:
-                good_matches.append(m)
+    if high_quality and scale > 1.2:
+        detail, amount = _map_detail(zoomed_in_image, full, scale, offset)
+        amount = _place(amount, draw_scale, draw_offset, area, cv2.INTER_LINEAR)[..., None]
+        patch = np.clip(patch + detail[top:bottom, left:right] * amount, 0, 255).astype(np.uint8)
+    canvas[top:bottom, left:right] = patch
 
-        if len(good_matches) > 10:
-            src_pts_small = np.float32([kp1_small[m.queryIdx].pt for m in good_matches]).reshape(-1, 1, 2)
-            dst_pts = np.float32([kp2[m.trainIdx].pt for m in good_matches]).reshape(-1, 1, 2)
-            src_pts = src_pts_small / sift_scale
-            matrix, _ = cv2.findHomography(dst_pts, src_pts, cv2.RANSAC, 5.0)
-
-            h, w, _ = result_minimap.shape
-            warped_image = cv2.warpPerspective(
-                zoomed_in_image, matrix, (w, h), flags=preset["warp_interp"])
-
-            overlay_mask = np.max(warped_image, axis=2) > 0
-            result_minimap[overlay_mask] = warped_image[overlay_mask]
-
-    encode_params = [cv2.IMWRITE_JPEG_QUALITY, preset["jpeg_quality"]]
-    _, img_encoded = cv2.imencode(".jpg", result_minimap, encode_params)
-    return img_encoded.tobytes()
+    params = [cv2.IMWRITE_JPEG_QUALITY, 95]
+    if high_quality:  # full color resolution keeps thin colored lines and icons crisp
+        params += [cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444]
+    return cv2.imencode(".jpg", canvas, params)[1].tobytes()
 
 
 def capture_screenshot():
-    from config import get_map_coordinates
+    from config import get_map_coordinates, is_map_configured
 
     screenshot = pyautogui.screenshot()
     screenshot_cv = np.array(screenshot)
@@ -126,8 +175,8 @@ def capture_screenshot():
 
     map_coords = get_map_coordinates()
 
-    # If coordinates are not set (all zeros), fall back to resolution-based coordinates
-    if all(value == 0 for value in map_coords.values()):
+    # If coordinates are not set, fall back to resolution-based coordinates
+    if not is_map_configured():
         screen_width, screen_height = pyautogui.size()
         game_resolution = (screen_width, screen_height)
         coordinates = {
@@ -150,7 +199,7 @@ def capture_screenshot():
                 map_coordinates[0]:map_coordinates[2]
             ]
         else:
-            raise ValueError(f"Unsupported resolution: {current_resolution}")
+            raise ValueError("Screenshot failed: set the minimap region first.")
 
     return screenshot_cv[
         map_coords["top"]:map_coords["bottom"],

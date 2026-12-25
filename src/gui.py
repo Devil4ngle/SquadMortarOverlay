@@ -1,19 +1,24 @@
+import ctypes
 import tkinter as tk
 from tkinter import simpledialog, messagebox
 import webbrowser
+import keyboard
 import requests
-from config import VERSION, save_config, get_icon_path, get_map_coordinates
+from functools import lru_cache
+from PIL import Image, ImageDraw, ImageTk
+from config import VERSION, save_config, get_icon_path, is_map_configured
 
-TEXT_CONTENT = """ First time setup: You need to configure the minimap Region. 
- A 3-second countdown will start, switch to Squad, and draw a red square
- over your minimap area (the Capslock one). 
- Press Enter to confirm the selection
- This will be saved even after restart in the config folder!
+BG, CARD, CONTROL, HOVER = "#121212", "#1d1d1d", "#2e2e2e", "#3b3b3b"
+TEXT, MUTED = "#f2f2f2", "#9a9a9a"
+ACCENT, ACCENT_HOVER = "#ffc400", "#ffd84d"  # same yellow as the capture icon
+FONT, FONT_BOLD = "Segoe UI", "Segoe UI Semibold"
 
- When pressing the Overlay screenshot hotkey:
- - The Minimap in Squad must be open (the Capslock one) 
- - Fully zoomed in/out screenshots on the Minimap might fail
- """
+SETUP_STEPS = (
+    "In SquadCalc, open Settings > Mortars and tick \"Squad Mortar Overlay connector\".",
+    "Click Allow when the browser asks to access apps on this device.",
+    "Click Minimap region, then drag a box over Squad's CapsLock map and press Enter.",
+)
+USAGE_HINT = "In game, open the CapsLock map and press the hotkey. Avoid zooming fully in or out."
 
 class MapCoordinateSelector:
     def __init__(self):
@@ -70,6 +75,10 @@ class MapCoordinateSelector:
     def end_selection(self, event):
         if self.current_rect:
             coords = self.canvas.coords(self.current_rect)
+            if abs(coords[2] - coords[0]) < 50 or abs(coords[3] - coords[1]) < 50:
+                self.coordinates = None
+                self.label.config(text="Too small. Click and drag a box over the whole map area.")
+                return
             self.coordinates = {
                 "left": int(min(coords[0], coords[2])),
                 "top": int(min(coords[1], coords[3])),
@@ -92,14 +101,17 @@ class MapCoordinateSelector:
         self.root.mainloop()
         return self.coordinates
 
+def version_tuple(version):
+    return tuple(int(part) for part in version.split("."))
+
 def check_version():
     api_url = "https://api.github.com/repos/Devil4ngle/SquadMortarOverlay/releases/latest"
     try:
-        response = requests.get(api_url)
-        response_json = response.json()
-        latest_version = response_json["tag_name"]
+        response = requests.get(api_url, timeout=5)
+        response.raise_for_status()
+        latest_version = response.json()["tag_name"].lstrip("v")
 
-        if latest_version == VERSION:
+        if version_tuple(latest_version) <= version_tuple(VERSION):
             messagebox.showinfo("Up to Date", "The application is up to date.")
         else:
             messagebox.showinfo(
@@ -117,9 +129,10 @@ class SettingsCallbacks:
     def __init__(self, settings, update_gui):
         self.settings = settings
         self.update_gui = update_gui
+        self.countdown_window = None
 
     def ask_font_size(self):
-        font_size = simpledialog.askinteger("Input", "Enter the Font Size:")
+        font_size = simpledialog.askinteger("Input", "Enter the Font Size:", minvalue=6, maxvalue=100)
         if font_size:
             self.settings["font_size"] = font_size
             save_config("font_size", font_size)
@@ -128,16 +141,25 @@ class SettingsCallbacks:
             self.update_gui()
 
     def ask_hotkey(self):
-        new_hotkey = simpledialog.askstring("Input", "Enter the hotkey:")
+        new_hotkey = simpledialog.askstring("Input", "Enter the hotkey (one key, for example F8):")
         if new_hotkey:
+            try:
+                new_hotkey = keyboard.normalize_name(new_hotkey.strip())
+                if len(new_hotkey) > 1:
+                    keyboard.key_to_scan_codes(new_hotkey)  # raises ValueError for unknown names
+            except ValueError:
+                messagebox.showerror("Hotkey", f"'{new_hotkey}' is not a single key. Combinations like ctrl+m don't work.")
+                return
             self.settings["hotkey"] = new_hotkey
             save_config("hotkey", new_hotkey)
             self.update_gui()
 
     def ask_coordinates(self):
         new_x = simpledialog.askinteger("Input", "Enter Coordinates X:")
+        if new_x is None:
+            return
         new_y = simpledialog.askinteger("Input", "Enter Coordinates Y:")
-        if new_x is not None and new_y is not None:
+        if new_y is not None:
             self.settings["coordinates_x"] = new_x
             self.settings["coordinates_y"] = new_y
             save_config("coordinates_x", new_x)
@@ -160,8 +182,10 @@ class SettingsCallbacks:
         save_config("high_quality", new_state)
         self.update_gui()
 
-    def countdown_and_select_map(self, button_map_area):
-        countdown_window = tk.Toplevel()
+    def select_map_area(self):
+        if self.countdown_window and self.countdown_window.winfo_exists():
+            return
+        countdown_window = self.countdown_window = tk.Toplevel()
         countdown_window.title("Countdown")
         countdown_window.geometry("200x100")
         countdown_window.attributes('-topmost', True)
@@ -170,6 +194,8 @@ class SettingsCallbacks:
         label.pack(expand=True)
         
         def update_countdown(count):
+            if not countdown_window.winfo_exists():  # closed by the user
+                return
             if count > 0:
                 label.config(text=f"Starting in: {count}")
                 countdown_window.after(1000, update_countdown, count - 1)
@@ -182,135 +208,143 @@ class SettingsCallbacks:
                         "Success",
                         "Map coordinates have been updated."
                     )
-                    button_map_area.config(text="Configure Minimap Region (Set)")
+                    self.update_gui()
         
         update_countdown(3)
 
-    def select_map_area(self, button_map_area):
-        self.countdown_and_select_map(button_map_area)
-        
+def use_dark_title_bar(root):
+    """Windows 10 20H1+ only; older versions keep the default title bar"""
+    try:
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(ctypes.c_int(1)), 4)
+    except Exception:
+        pass
+
+@lru_cache(maxsize=None)
+def rounded(width, height, radius, color, bg, knob=None):
+    """Anti-aliased rounded rectangle; knob ("left"/"right") turns it into a switch"""
+    k = 4
+    image = Image.new("RGB", (width * k, height * k), bg)
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((0, 0, width * k - 1, height * k - 1), radius * k, fill=color)
+    if knob:
+        gap = height * k // 7
+        size = height * k - 2 * gap
+        x = gap if knob == "left" else width * k - gap - size
+        draw.ellipse((x, gap, x + size, gap + size), fill=BG if color in (ACCENT, ACCENT_HOVER) else TEXT)
+    return ImageTk.PhotoImage(image.resize((width, height), Image.LANCZOS))
+
+def image_button(parent, command, **options):
+    bg = parent["bg"]
+    return tk.Button(
+        parent, command=command, compound="center", bg=bg, activebackground=bg,
+        fg=TEXT, activeforeground=TEXT, relief=tk.FLAT, bd=0, padx=0, pady=0,
+        highlightthickness=0, cursor="hand2", **options
+    )
+
+def paint(button, width, height, radius, color, hover, knob=None):
+    """Sets the button background, including its hover state"""
+    normal, hovered = (rounded(width, height, radius, c, button["bg"], knob) for c in (color, hover))
+    fg = BG if color == ACCENT else TEXT
+    button.config(image=normal, fg=fg, activeforeground=fg)
+    button.bind("<Enter>", lambda _: button.config(image=hovered))
+    button.bind("<Leave>", lambda _: button.config(image=normal))
+
 def create_gui(settings):
     root = tk.Tk()
     root.title(f"Squad Mortar Overlay {VERSION}")
     root.resizable(width=False, height=False)
     root.iconbitmap(get_icon_path())
+    use_dark_title_bar(root)
+
+    scale = root.winfo_fpixels("1i") / 96
+    def px(size):
+        return round(size * scale)
+
+    root.configure(bg=BG, padx=px(12), pady=px(12))
+
+    def card(column, width):
+        frame = tk.Frame(root, bg=CARD, width=px(width), height=px(212))
+        # Its own widget: a Label holding the content itself would paint over it when redrawn
+        tk.Label(frame, bd=0, image=rounded(px(width), px(212), px(10), CARD, BG)).place(x=0, y=0)
+        frame.grid(row=0, column=column, padx=(px(10) if column else 0, 0))
+        frame.grid_propagate(False)
+        frame.columnconfigure(1, weight=1)
+        return frame
+
+    # Settings card: one row per setting, caption left and control right
+    options = card(0, 300)
+    options.rowconfigure((0, 7), minsize=px(7))
+    controls = {}
 
     def update_gui_elements():
-        button_toggle_coordinates.config(
-            text="Toggle Mortar Overlay Display: " + ("VISIBLE" if settings["coordinates_visible"] else "HIDDEN")
-        )
-        button_hotkey.config(
-            text=f"Minimap Screenshot Hotkey: '{settings['hotkey']}'"
-        )
-        button_font_size.config(
-            text=f"Overlay Text Size: {settings['font_size']}px"
-        )
-        button_coordinates.config(
-            text=f"Overlay Window Position: X:{settings['coordinates_x']} Y:{settings['coordinates_y']}"
-        )
-        button_quality.config(
-            text="Overlay Quality: " + ("HIGH (slower)" if settings["high_quality"] else "FAST")
-        )
+        hint.config(text=USAGE_HINT, fg=MUTED)
+        for name in ("coordinates_visible", "high_quality"):
+            on = settings[name]
+            paint(controls[name], px(40), px(22), px(11), ACCENT if on else CONTROL,
+                  ACCENT_HOVER if on else HOVER, "right" if on else "left")
+
+        map_set = is_map_configured()
+        for name, value, highlight in (
+            ("font_size", f"{settings['font_size']} px", False),
+            ("position", f"{settings['coordinates_x']}, {settings['coordinates_y']}", False),
+            ("hotkey", settings["hotkey"], False),
+            ("map_region", "Change" if map_set else "Not set", not map_set),
+        ):
+            controls[name].config(text=value)
+            paint(controls[name], px(92), px(26), px(6), ACCENT if highlight else CONTROL,
+                  ACCENT_HOVER if highlight else HOVER)
 
     callbacks = SettingsCallbacks(settings, update_gui_elements)
+    for row, (name, caption, command) in enumerate((
+        ("coordinates_visible", "Show overlay", callbacks.toggle_coordinate_window),
+        ("high_quality", "High quality (slower)", callbacks.toggle_quality),
+        ("font_size", "Text size", callbacks.ask_font_size),
+        ("position", "Overlay position", callbacks.ask_coordinates),
+        ("hotkey", "Screenshot hotkey", callbacks.ask_hotkey),
+        ("map_region", "Minimap region", callbacks.select_map_area),
+    ), 1):
+        options.rowconfigure(row, weight=1, uniform="rows")
+        tk.Label(options, text=caption, bg=CARD, fg=TEXT, font=(FONT, 10)).grid(
+            row=row, column=0, sticky="w", padx=(px(16), 0))
+        controls[name] = image_button(options, command, font=(FONT, 10))
+        controls[name].grid(row=row, column=1, sticky="e", padx=(0, px(16)))
 
-    text = tk.Text(root, wrap="word", height=10, state=tk.NORMAL, bg="black", fg="yellow")
-    text.insert(tk.END, TEXT_CONTENT)
-    text.config(state=tk.DISABLED)
-    text.pack(expand=True, fill=tk.BOTH)
+    # Setup card
+    setup = card(1, 320)
+    tk.Label(setup, text="First-time setup", bg=CARD, fg=ACCENT, font=(FONT_BOLD, 11)).grid(
+        row=0, column=0, columnspan=2, sticky="w", padx=px(16), pady=(px(10), px(2)))
+    for row, step in enumerate(SETUP_STEPS, 1):
+        tk.Label(setup, text=row, bg=CARD, fg=ACCENT, font=(FONT_BOLD, 8), bd=0, compound="center",
+                 image=rounded(px(18), px(18), px(9), CONTROL, CARD)).grid(
+            row=row, column=0, sticky="n", padx=(px(16), px(8)), pady=(px(4), 0))
+        tk.Label(setup, text=step, bg=CARD, fg=TEXT, font=(FONT, 9), justify=tk.LEFT,
+                 wraplength=px(262)).grid(row=row, column=1, sticky="w", pady=px(2))
+    hint = tk.Label(setup, text=USAGE_HINT, bg=CARD, fg=MUTED, font=(FONT, 9), justify=tk.LEFT,
+                    wraplength=px(286))
+    hint.grid(row=4, column=0, columnspan=2, sticky="w", padx=px(16), pady=(px(6), 0))
 
-    frames = [tk.Frame(root, bg="black") for _ in range(3)]
-    button_style = {"bg": "gray", "fg": "white"}
-    
-    # Frame 0 buttons
-    button_toggle_coordinates = tk.Button(
-        frames[0],
-        text="Toggle Mortar Overlay Display: " + ("VISIBLE" if settings["coordinates_visible"] else "HIDDEN"),
-        command=callbacks.toggle_coordinate_window,
-        **button_style
-    )
-    button_hotkey = tk.Button(
-        frames[0],
-        text=f"Minimap Screenshot Hotkey: '{settings['hotkey']}'",
-        command=callbacks.ask_hotkey,
-        **button_style
-    )
-    button_quality = tk.Button(
-        frames[0],
-        text="Overlay Quality: " + ("HIGH (slower)" if settings["high_quality"] else "FAST"),
-        command=callbacks.toggle_quality,
-        **button_style
-    )
+    # The hint doubles as the place where a failed screenshot is reported
+    root.show_capture_result = lambda error: root.after(
+        0, lambda: hint.config(text=error or USAGE_HINT, fg=ACCENT if error else MUTED))
 
-    # Frame 1 buttons
-    button_font_size = tk.Button(
-        frames[1],
-        text=f"Overlay Text Size: {settings['font_size']}px",
-        command=callbacks.ask_font_size,
-        **button_style
-    )
-    button_coordinates = tk.Button(
-        frames[1],
-        text=f"Overlay Window Position: X:{settings['coordinates_x']} Y:{settings['coordinates_y']}",
-        command=callbacks.ask_coordinates,
-        **button_style
-    )
-    
-    # Check if map coordinates are set
-    map_coords = get_map_coordinates()
-    is_map_configured = not all(value == 0 for value in map_coords.values())
-    
-    button_map_area = tk.Button(
-        frames[1],
-        text="Configure Minimap Region" + (" (SET)" if is_map_configured else "(NOT SET)"),
-        command=lambda: callbacks.select_map_area(button_map_area),
-        **button_style
-    )
+    update_gui_elements()
 
-    # Frame 2 buttons
-    button_github = tk.Button(
-        frames[2],
-        text="View Source Code (GitHub)",
-        command=lambda: webbrowser.open("https://github.com/Devil4ngle/SquadMortarOverlay"),
-        **button_style
-    )
-    button_discord = tk.Button(
-        frames[2],
-        text="Join Support Discord",
-        command=lambda: webbrowser.open("https://discord.gg/ghrksNETNA"),
-        **button_style
-    )
-    button_html = tk.Button(
-        frames[2],
-        text="Open SquadCalc Website",
-        command=lambda: webbrowser.open("https://squadcalc.app/"),
-        **button_style
-    )
-    button_update = tk.Button(
-        frames[2],
-        text="Check for Updates",
-        command=check_version,
-        **button_style
-    )
+    # Links
+    links = tk.Frame(root, bg=BG)
+    links.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(10), 0))
+    squadcalc = image_button(links, lambda: webbrowser.open("https://squadcalc.app/"),
+                             text="Open SquadCalc", font=(FONT_BOLD, 10))
+    paint(squadcalc, px(140), px(30), px(6), ACCENT, ACCENT_HOVER)
+    squadcalc.pack(side=tk.RIGHT)
+    for text, width, command in (
+        ("GitHub", 76, lambda: webbrowser.open("https://github.com/Devil4ngle/SquadMortarOverlay")),
+        ("Discord", 76, lambda: webbrowser.open("https://discord.gg/ghrksNETNA")),
+        ("Check for updates", 136, check_version),
+    ):
+        link = image_button(links, command, text=text, font=(FONT, 10))
+        paint(link, px(width), px(30), px(6), CONTROL, HOVER)
+        link.pack(side=tk.LEFT, padx=(0, px(8)))
 
-    # Pack buttons in frames
-    for frame_idx, frame_buttons in enumerate([
-        [button_toggle_coordinates, button_quality, button_hotkey],
-        [button_font_size, button_coordinates, button_map_area],
-        [button_github, button_discord, button_update, button_html]
-    ]):
-        for i, button in enumerate(frame_buttons):
-            button.pack(
-                side=tk.LEFT,
-                fill=tk.X,
-                expand=True,
-                padx=(5 if i == 0 else 0, 5),
-                pady=(5, 0 if frame_idx < 2 else 5)
-            )
-        frames[frame_idx].pack(fill=tk.X)
-
-    def on_closing():
-        root.destroy()
-
-    root.protocol("WM_DELETE_WINDOW", on_closing)
     return root

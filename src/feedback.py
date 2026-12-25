@@ -93,6 +93,11 @@ def play_shutter_sound():
             pass
 
 
+def play_error_sound():
+    if _HAS_WINSOUND:
+        winsound.MessageBeep(winsound.MB_ICONHAND)
+
+
 class CaptureNotification:
     """Camera icon at a map corner + an outline of the captured region."""
 
@@ -120,6 +125,7 @@ class CaptureNotification:
 
     def _make_overlay_window(self):
         w = tk.Toplevel()
+        w.withdraw()
         w.overrideredirect(True)
         w.wm_attributes("-topmost", True)
         w.wm_attributes("-disabled", True)

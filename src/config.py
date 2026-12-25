@@ -3,7 +3,7 @@ import os
 import json
 import sys
 
-VERSION = "2.4.2"
+VERSION = "2.4.3"
 
 DEFAULT_CONFIG = {
     "hotkey": "!",
@@ -39,16 +39,33 @@ def get_map_coordinates():
         config_data = json.load(config_file)
         return config_data.get("map_coordinates", DEFAULT_CONFIG["map_coordinates"])
     
+def is_map_configured():
+    """True if a usable (non-empty) minimap region has been saved"""
+    c = get_map_coordinates()
+    return c["right"] > c["left"] and c["bottom"] > c["top"]
+
 def ensure_config_directory():
     """Ensures the config directory exists"""
     if not os.path.exists(CONFIG_DIR):
         os.makedirs(CONFIG_DIR)
 
+def write_config(config_data):
+    """Replaces the file in one step, so a crash while saving can't leave half a file"""
+    with open(CONFIG_FILE_PATH + ".tmp", "w") as config_file:
+        json.dump(config_data, config_file, indent=4)
+    os.replace(CONFIG_FILE_PATH + ".tmp", CONFIG_FILE_PATH)
+
 def create_default_config():
-    """Creates default configuration file if it doesn't exist"""
-    if not os.path.exists(CONFIG_FILE_PATH):
-        with open(CONFIG_FILE_PATH, "w") as config_file:
-            json.dump(DEFAULT_CONFIG, config_file, indent=4)
+    """Creates default configuration file if it doesn't exist or can't be read"""
+    try:
+        with open(CONFIG_FILE_PATH, "r") as config_file:
+            if isinstance(json.load(config_file), dict):
+                return
+    except (FileNotFoundError, ValueError):
+        pass
+    if os.path.exists(CONFIG_FILE_PATH):
+        os.replace(CONFIG_FILE_PATH, CONFIG_FILE_PATH + ".broken")
+    write_config(DEFAULT_CONFIG)
 
 def read_config(key):
     """Reads a specific configuration value"""
@@ -61,9 +78,7 @@ def save_config(key, value):
     with open(CONFIG_FILE_PATH, "r") as config_file:
         existing_config = json.load(config_file)
     existing_config[key] = value
-
-    with open(CONFIG_FILE_PATH, "w") as config_file:
-        json.dump(existing_config, config_file, indent=4)
+    write_config(existing_config)
 
 def load_config():
     """Loads and returns the entire configuration"""
@@ -86,5 +101,5 @@ def get_icon_path():
         base_path = sys._MEIPASS
     except Exception:
         icon_path = "favicon.ico"
-        base_path = os.path.abspath(".")
+        base_path = os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base_path, icon_path)
