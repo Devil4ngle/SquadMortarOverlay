@@ -1,10 +1,11 @@
 import ctypes
 import tkinter as tk
-from tkinter import simpledialog, messagebox
+from tkinter import font, simpledialog, messagebox
 import webbrowser
 import keyboard
 import requests
 from functools import lru_cache
+from urllib.parse import quote
 from PIL import Image, ImageDraw, ImageTk
 from config import VERSION, save_config, get_icon_path, is_map_configured
 
@@ -125,6 +126,9 @@ def check_version():
             f"An error occurred while checking for updates: {str(e)}"
         )
 
+def squadcalc_url(server):
+    return "https://squadcalc.app/" + (f"?server={quote(server['id'])}" if server else "")
+
 class SettingsCallbacks:
     def __init__(self, settings, update_gui):
         self.settings = settings
@@ -180,6 +184,38 @@ class SettingsCallbacks:
         new_state = not self.settings["high_quality"]
         self.settings["high_quality"] = new_state
         save_config("high_quality", new_state)
+        self.update_gui()
+
+    def choose_server(self, button):
+        from server import request_servers
+        button.config(state=tk.DISABLED)  # until SquadCalc has answered
+        request_servers(lambda servers: self.show_server_menu(button, servers))
+
+    def show_server_menu(self, button, servers):
+        button.config(state=tk.NORMAL)
+        menu = tk.Menu(button, tearoff=0, bg=CARD, fg=TEXT, activebackground=HOVER, activeforeground=TEXT)
+
+        def add(label, server):
+            menu.add_command(label=label, command=lambda: self.set_server(server))
+
+        if servers is None:
+            menu.add_command(label="No answer from SquadCalc. Is it open and connected?", state=tk.DISABLED)
+        else:
+            if servers["selected"]:
+                add(f"Selected now: {servers['selected']['name']}", servers["selected"])
+            else:
+                menu.add_command(label="No server selected in SquadCalc", state=tk.DISABLED)
+            if servers["favorites"]:
+                menu.add_separator()
+            for favorite in servers["favorites"]:
+                add(f"\u2605 {favorite['name']}", favorite)
+        menu.add_separator()
+        add("Open without a server", None)
+        menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def set_server(self, server):
+        self.settings["server"] = server
+        save_config("server", server)
         self.update_gui()
 
     def select_map_area(self):
@@ -251,6 +287,12 @@ def paint(button, width, height, radius, color, hover, knob=None):
     button.bind("<Enter>", lambda _: button.config(image=hovered))
     button.bind("<Leave>", lambda _: button.config(image=normal))
 
+def shorten(text, text_font, width):
+    """A button grows with its text, which would widen the whole window"""
+    while text_font.measure(text) > width:
+        text = text[:-2] + "\u2026"
+    return text
+
 def create_gui(settings):
     root = tk.Tk()
     root.title(f"Squad Mortar Overlay {VERSION}")
@@ -280,6 +322,8 @@ def create_gui(settings):
 
     def update_gui_elements():
         hint.config(text=USAGE_HINT, fg=MUTED)
+        server_name = settings["server"]["name"] if settings["server"] else "none"
+        server.config(text=shorten(f"Server: {server_name}", font.Font(font=server["font"]), px(142)))
         for name in ("coordinates_visible", "high_quality"):
             on = settings[name]
             paint(controls[name], px(40), px(22), px(11), ACCENT if on else CONTROL,
@@ -329,15 +373,16 @@ def create_gui(settings):
     root.show_capture_result = lambda error: root.after(
         0, lambda: hint.config(text=error or USAGE_HINT, fg=ACCENT if error else MUTED))
 
-    update_gui_elements()
-
     # Links
     links = tk.Frame(root, bg=BG)
     links.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(px(10), 0))
-    squadcalc = image_button(links, lambda: webbrowser.open("https://squadcalc.app/"),
+    squadcalc = image_button(links, lambda: webbrowser.open(squadcalc_url(settings["server"])),
                              text="Open SquadCalc", font=(FONT_BOLD, 10))
     paint(squadcalc, px(140), px(30), px(6), ACCENT, ACCENT_HOVER)
     squadcalc.pack(side=tk.RIGHT)
+    server = image_button(links, lambda: callbacks.choose_server(server), font=(FONT, 10))
+    paint(server, px(158), px(30), px(6), CONTROL, HOVER)
+    server.pack(side=tk.RIGHT, padx=(0, px(8)))
     for text, width, command in (
         ("GitHub", 76, lambda: webbrowser.open("https://github.com/Devil4ngle/SquadMortarOverlay")),
         ("Discord", 76, lambda: webbrowser.open("https://discord.gg/ghrksNETNA")),
@@ -347,4 +392,5 @@ def create_gui(settings):
         paint(link, px(width), px(30), px(6), CONTROL, HOVER)
         link.pack(side=tk.LEFT, padx=(0, px(8)))
 
+    update_gui_elements()
     return root

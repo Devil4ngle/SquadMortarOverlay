@@ -12,6 +12,7 @@ DEFAULT_CONFIG = {
     "font_size": 17,
     "coordinates_visible": True,
     "high_quality": False,
+    "server": None,
     "map_coordinates": {
         "top": 0,
         "left": 0,
@@ -91,6 +92,7 @@ def load_config():
         "font_size": read_config("font_size"),
         "coordinates_visible": read_config("coordinates_visible"),
         "high_quality": read_config("high_quality"),
+        "server": read_config("server"),
     }
     
 

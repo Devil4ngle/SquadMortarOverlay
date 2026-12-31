@@ -52,6 +52,7 @@ The first screenshot on each map takes a little longer.
 | **Overlay position** | Where the overlay text is on your screen, in pixels from the left and from the top. |
 | **Screenshot hotkey** | The key that takes the screenshot. One key only, for example `F8`. Combinations like `ctrl+m` don't work. |
 | **Minimap region** | The part of your screen that is captured. |
+| **Server** | Which server **Open SquadCalc** starts with: the one selected in SquadCalc right now or one of your SquadCalc favorites. SquadCalc must be connected to choose one. |
 | **Check for updates** | Tells you if there is a newer version. |
 
 Settings are saved in the `config` folder, in the folder you start the app from.

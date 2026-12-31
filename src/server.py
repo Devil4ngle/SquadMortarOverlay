@@ -1,4 +1,5 @@
 import asyncio
+import json
 from concurrent.futures import Future
 import websockets
 import threading
@@ -117,6 +118,9 @@ class CoordinateWindow:
 
 # Global list to track all coordinate windows
 coordinate_windows = []
+# Open connections that send coordinates, one per SquadCalc tab, and the event loop they run in
+coordinate_sockets = []
+coordinate_loop = None
 # Singleton toast that confirms a screenshot was taken (sound + on-screen text).
 _capture_notifier = None
 
@@ -179,20 +183,49 @@ async def handle_map(websocket, settings):
             await asyncio.sleep(0.1)
     except websockets.exceptions.ConnectionClosed:
         pass
+def request_servers(callback):
+    """Asks SquadCalc for its selected server and favorites, and the tab used last wins. Calls
+    callback in the GUI thread with {"selected": server or None, "favorites": [server, ...]},
+    each server being {"id", "name"}, or with None if there is no answer. One request at a time."""
+    sockets = list(coordinate_sockets)
+    if not sockets:
+        callback(None)
+        return
+
+    async def ask(websocket):
+        websocket.servers_answer = asyncio.get_running_loop().create_future()
+        await websocket.send("Servers")
+        return json.loads(await asyncio.wait_for(websocket.servers_answer, 2))
+
+    async def ask_all():
+        # SquadCalc versions without this feature never answer: their timeout ends up in here too
+        answers = await asyncio.gather(*map(ask, sockets), return_exceptions=True)
+        answers = [answer for answer in answers if isinstance(answer, dict)]
+        run_in_gui(callback, max(answers, key=lambda a: a.get("lastFocus", 0), default=None))
+    asyncio.run_coroutine_threadsafe(ask_all(), coordinate_loop)
+
 async def handle_coordinates(websocket, settings):
     coordinate_window = None
     try:
         await websocket.send("Open")
         coordinate_window = await asyncio.wrap_future(run_in_gui(CoordinateWindow, settings))
         register_coordinate_window(coordinate_window)
+        websocket.servers_answer = None
+        coordinate_sockets.append(websocket)
         
         while True:
             response = await websocket.recv()
+            if response.startswith("{"):  # the answer to "Servers", coordinates never start like this
+                if websocket.servers_answer and not websocket.servers_answer.done():
+                    websocket.servers_answer.set_result(response)
+                continue
             coordinate_window.update_coordinates(response)
             
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
+        if websocket in coordinate_sockets:
+            coordinate_sockets.remove(websocket)
         if coordinate_window:
             coordinate_windows.remove(coordinate_window)
             run_in_gui(coordinate_window.window.destroy)
@@ -209,6 +242,8 @@ def start_server_loop(server_type, settings):
             await asyncio.Future()
 
     async def start_coordinate_server():
+        global coordinate_loop
+        coordinate_loop = asyncio.get_running_loop()
         async with serve(
             lambda ws: handle_coordinates(ws, settings),
             "localhost",
